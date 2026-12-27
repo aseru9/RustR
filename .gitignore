@@ -1,0 +1,28 @@
+# Gradle & Build
+.gradle/
+build/
+out/
+*.log
+
+# Rust build artifacts (compiled natives live in src/main/resources/natives/)
+native/target/
+native/Cargo.lock
+
+# Minecraft runtime
+run/
+logs/
+crash-reports/
+config/
+saves/
+mods/
+.rustr-cache/
+.rustr-natives/
+
+# IDE & OS
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+.DS_Store
+Thumbs.db

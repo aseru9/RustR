@@ -1,0 +1,139 @@
+name: Build RustR Universal Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            dir: windows-x86_64
+            file: rustr_native.dll
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            dir: linux-x86_64
+            file: librustr_native.so
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            dir: linux-aarch64
+            file: librustr_native.so
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build native library
+        working-directory: native
+        env:
+          RUSTFLAGS: ${{ matrix.os == 'windows-latest' && '-C target-feature=+crt-static' || '' }}
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Prepare native package and SHA-256 metadata
+        shell: bash
+        run: |
+          mkdir -p "dist-native/${{ matrix.dir }}"
+          cp "native/target/${{ matrix.target }}/release/${{ matrix.file }}" "dist-native/${{ matrix.dir }}/${{ matrix.file }}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            HASH=$(sha256sum "dist-native/${{ matrix.dir }}/${{ matrix.file }}" | awk '{print $1}')
+          else
+            HASH=$(shasum -a 256 "dist-native/${{ matrix.dir }}/${{ matrix.file }}" | awk '{print $1}')
+          fi
+          printf "sha256=%s\n" "$HASH" > "dist-native/${{ matrix.dir }}/rustr_native.meta"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-${{ matrix.dir }}
+          path: dist-native/${{ matrix.dir }}
+
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build macOS libraries
+        working-directory: native
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+      - name: Package macOS binaries and SHA-256 metadata
+        shell: bash
+        run: |
+          for pair in "aarch64-apple-darwin:macos-aarch64" "x86_64-apple-darwin:macos-x86_64"; do
+            target="${pair%%:*}"
+            dir="${pair##*:}"
+            mkdir -p "dist-native/$dir"
+            cp "native/target/$target/release/librustr_native.dylib" "dist-native/$dir/librustr_native.dylib"
+            HASH=$(shasum -a 256 "dist-native/$dir/librustr_native.dylib" | awk '{print $1}')
+            printf "sha256=%s\n" "$HASH" > "dist-native/$dir/rustr_native.meta"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-macos-aarch64
+          path: dist-native/macos-aarch64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-macos-x86_64
+          path: dist-native/macos-x86_64
+
+  package-jar:
+    needs: [build-native, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: native-*
+          path: downloaded-natives
+      - name: Bundle all native libraries into resources
+        shell: bash
+        run: |
+          rm -rf src/main/resources/natives
+          mkdir -p src/main/resources/natives
+          for d in downloaded-natives/native-*; do
+            plat="${d#downloaded-natives/native-}"
+            mkdir -p "src/main/resources/natives/$plat"
+            cp -f "$d"/* "src/main/resources/natives/$plat/"
+          done
+          ls -la src/main/resources/natives/*
+      - name: Build universal NeoForge JAR
+        run: |
+          chmod +x gradlew
+          ./gradlew compileJava jar --no-daemon
+      - name: Verify all 5 native platforms inside JAR
+        shell: bash
+        run: |
+          JAR=$(ls build/libs/rustr-*-neoforge.jar | head -n 1)
+          echo "Verifying $JAR"
+          CONTENTS=$(jar tf "$JAR")
+          for expected in \
+            "natives/windows-x86_64/rustr_native.dll" \
+            "natives/windows-x86_64/rustr_native.meta" \
+            "natives/linux-x86_64/librustr_native.so" \
+            "natives/linux-x86_64/rustr_native.meta" \
+            "natives/linux-aarch64/librustr_native.so" \
+            "natives/linux-aarch64/rustr_native.meta" \
+            "natives/macos-aarch64/librustr_native.dylib" \
+            "natives/macos-aarch64/rustr_native.meta" \
+            "natives/macos-x86_64/librustr_native.dylib" \
+            "natives/macos-x86_64/rustr_native.meta"; do
+            grep -Fxq -- "$expected" <<< "$CONTENTS" || { echo "MISSING: $expected"; exit 1; }
+          done
+          INNER=$(grep -Ec '^net/rustr/mixin/.*\$.*\.class$' <<< "$CONTENTS" || true)
+          echo "MIXIN_INNER_CLASSES=$INNER"
+          test "$INNER" -eq 0
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rustr-universal-jar
+          path: build/libs/*.jar
